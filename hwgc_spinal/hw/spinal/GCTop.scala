@@ -6,10 +6,24 @@ import spinal.lib.StreamArbiterFactory
 
 import scala.language.postfixOps
 
-class GCTop extends Module with GCTopParameters{
+class GCTop(
+    prePopEnabled: Boolean = true,
+    trace2FetchEnabled: Boolean = true,
+    cachesEnabled: Boolean = true,
+    dualSlotEnabled: Boolean = true,
+    copyTraceDecoupled: Boolean = true
+) extends Module with GCTopParameters {
   val io = new GCTopIO
 
-  val accs = Seq.fill(1)(new GCAccTop)
+  val accs = Seq.fill(1)(
+    new GCAccTop(
+      prePopEnabled = prePopEnabled,
+      trace2FetchEnabled = trace2FetchEnabled,
+      cachesEnabled = cachesEnabled,
+      dualSlotEnabled = dualSlotEnabled,
+      copyTraceDecoupled = copyTraceDecoupled
+    )
+  )
 
   // StreamArbiterFactory 做 Stream 输出的 多选器
   // roundRobin 轮询, 使用on(Seq())
@@ -31,4 +45,22 @@ class GCTop extends Module with GCTopParameters{
 
 object GCTopVerilog extends App{
   Config.spinal.generateVerilog(new GCTop())
+}
+
+object GCTopNonPrePopVerilog extends App {
+  Config.spinal.generateVerilog(
+    new GCTop(prePopEnabled = false, trace2FetchEnabled = false)
+  )
+}
+
+object GCTopNonCacheVerilog extends App {
+  Config.spinal.generateVerilog(new GCTop(cachesEnabled = false))
+}
+
+object GCTopSingleSlotVerilog extends App {
+  Config.spinal.generateVerilog(new GCTop(dualSlotEnabled = false))
+}
+
+object GCTopNonCopyTraceVerilog extends App {
+  Config.spinal.generateVerilog(new GCTop(copyTraceDecoupled = false))
 }

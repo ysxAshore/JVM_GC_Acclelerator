@@ -25,7 +25,10 @@ case class SlotCtx() extends Bundle with GCTopParameters {
   val destRegionAttr       = UInt(16 bits)
 }
 
-class GCOopProcess extends Module with HWParameters with GCTopParameters with GCParameters {
+class GCOopProcess(
+    cachesEnabled: Boolean = true,
+    dualSlotEnabled: Boolean = true
+) extends Module with HWParameters with GCTopParameters with GCParameters {
   val io = new Bundle {
     val Mreq0                = master(new LocalMMUIO)
     val Mreq1                = master(new LocalMMUIO)
@@ -166,6 +169,20 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
   val heapRegionCacheTag     = Vec.fill(heapRegionCacheEntries)(RegInit(U(0, MMUAddrWidth bits)))
   val heapRegionCache        = Vec.fill(heapRegionCacheEntries)(RegInit(False))
   val heapRegionCacheReplacePtr = RegInit(U(0, log2Up(heapRegionCacheEntries) bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until regionAttrCacheEntries) {
+      regionAttrCacheValid(i).allowUnsetRegToAvoidLatch()
+      regionAttrCacheTag(i).allowUnsetRegToAvoidLatch()
+      regionAttrCache(i).allowUnsetRegToAvoidLatch()
+    }
+    regionAttrCacheReplacePtr.allowUnsetRegToAvoidLatch()
+    for (i <- 0 until heapRegionCacheEntries) {
+      heapRegionCacheValid(i).allowUnsetRegToAvoidLatch()
+      heapRegionCacheTag(i).allowUnsetRegToAvoidLatch()
+      heapRegionCache(i).allowUnsetRegToAvoidLatch()
+    }
+    heapRegionCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
 
   val srcRegionAttrAddr     = Vec.fill(2)(UInt(MMUAddrWidth bits))
   val destRegionAttrAddr    = Vec.fill(2)(UInt(MMUAddrWidth bits))
@@ -183,25 +200,34 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
     destRegionAttrAddr(i)   := destRegionAttrAddrOf(i)
     heapRegionLookupAddr(i) := heapRegionLookupAddrOf(i)
 
-    val srcRegionHitVec = Vec.fill(regionAttrCacheEntries)(Bool())
-    val destRegionHitVec = Vec.fill(regionAttrCacheEntries)(Bool())
-    for (j <- 0 until regionAttrCacheEntries) {
-      srcRegionHitVec(j)  := regionAttrCacheValid(j) && regionAttrCacheTag(j) === srcRegionAttrAddr(i)
-      destRegionHitVec(j) := regionAttrCacheValid(j) && regionAttrCacheTag(j) === destRegionAttrAddr(i)
+    if (cachesEnabled) {
+      val srcRegionHitVec = Vec.fill(regionAttrCacheEntries)(Bool())
+      val destRegionHitVec = Vec.fill(regionAttrCacheEntries)(Bool())
+      for (j <- 0 until regionAttrCacheEntries) {
+        srcRegionHitVec(j)  := regionAttrCacheValid(j) && regionAttrCacheTag(j) === srcRegionAttrAddr(i)
+        destRegionHitVec(j) := regionAttrCacheValid(j) && regionAttrCacheTag(j) === destRegionAttrAddr(i)
+      }
+
+      srcRegionAttrHit(i)       := srcRegionHitVec.orR
+      srcRegionAttrHitIndex(i)  := OHToUInt(srcRegionHitVec.asBits)
+      destRegionAttrHit(i)      := destRegionHitVec.orR
+      destRegionAttrHitIndex(i) := OHToUInt(destRegionHitVec.asBits)
+
+      val heapHitVec = Vec.fill(heapRegionCacheEntries)(Bool())
+      for (j <- 0 until heapRegionCacheEntries) {
+        heapHitVec(j) := heapRegionCacheValid(j) && heapRegionCacheTag(j) === heapRegionLookupAddr(i)
+      }
+
+      heapRegionHit(i)      := heapHitVec.orR
+      heapRegionHitIndex(i) := OHToUInt(heapHitVec.asBits)
+    } else {
+      srcRegionAttrHit(i)       := False
+      srcRegionAttrHitIndex(i)  := 0
+      destRegionAttrHit(i)      := False
+      destRegionAttrHitIndex(i) := 0
+      heapRegionHit(i)          := False
+      heapRegionHitIndex(i)     := 0
     }
-
-    srcRegionAttrHit(i)       := srcRegionHitVec.orR
-    srcRegionAttrHitIndex(i)  := OHToUInt(srcRegionHitVec.asBits)
-    destRegionAttrHit(i)      := destRegionHitVec.orR
-    destRegionAttrHitIndex(i) := OHToUInt(destRegionHitVec.asBits)
-
-    val heapHitVec = Vec.fill(heapRegionCacheEntries)(Bool())
-    for (j <- 0 until heapRegionCacheEntries) {
-      heapHitVec(j) := heapRegionCacheValid(j) && heapRegionCacheTag(j) === heapRegionLookupAddr(i)
-    }
-
-    heapRegionHit(i)      := heapHitVec.orR
-    heapRegionHitIndex(i) := OHToUInt(heapHitVec.asBits)
   }
 
   val regionAttrFillValid = Vec.fill(2)(Bool())
@@ -238,7 +264,13 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
 
   // 如果两个 slot 都空，直接 ready; 如果 pipeline 非空, 必须 allowSecondInFlight=True， 才允许 Fetch 再发一个任务进来
   io.SlotIsEmpty := pipeEmpty
-  io.Fetch2Process.cmd.ready := hasFreeSlot && (pipeEmpty || allowSecondInFlight)
+  io.Fetch2Process.cmd.ready := (
+    if (dualSlotEnabled) {
+      hasFreeSlot && (pipeEmpty || allowSecondInFlight)
+    } else {
+      !slotValid(0)
+    }
+  )
   io.Fetch2Process.Done := fetchReleasePulse
 
   // Process2CopySurvivor isTypeArray capture (不需要复制 可以提前释放)
@@ -264,10 +296,18 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
 
 
   when(fetchAccept) {
-    when(!slotValid(0)) {
-      allocToSlot(0)
-    } otherwise {
-      allocToSlot(1)
+    if (dualSlotEnabled) {
+      when(!slotValid(0)) {
+        allocToSlot(0)
+      } otherwise {
+        allocToSlot(1)
+      }
+    } else {
+      when(!slotValid(0)) {
+        allocToSlot(0)
+      } otherwise {
+        allocToSlot(1)
+      }
     }
   }
 
@@ -287,10 +327,12 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
   // allowSecondInFlight 的集中更新 (应该不会有同周期的 fetchReleasePulse 和 fetchAccept 均有效)
   // 如果本周期有 slotReleaseFetch，则允许 Fetch 后续再发一个任务
   // 如果本周期只是 Fetch 被接收，则消耗这个 token
-  when(fetchReleasePulse) {
-    allowSecondInFlight := True
-  } elsewhen fetchAccept {
-    allowSecondInFlight := False
+  if (dualSlotEnabled) {
+    when(fetchReleasePulse) {
+      allowSecondInFlight := True
+    } elsewhen fetchAccept {
+      allowSecondInFlight := False
+    }
   }
 
   // slot FSM visibility for shared-output arbitration
@@ -506,6 +548,7 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
 
   // Shared regionAttrCache fill
   // Reg Vec 可以同周期写不同 entry，因此两个 slot 同周期返回时不再丢弃 slot1 fill。
+  if (cachesEnabled) {
   when(regionAttrFillValid(0) && regionAttrFillValid(1)) {
     when(regionAttrFillAddr(0) === regionAttrFillAddr(1)) {
       regionAttrCacheValid(regionAttrCacheReplacePtr) := True
@@ -575,6 +618,7 @@ class GCOopProcess extends Module with HWParameters with GCTopParameters with GC
     heapRegionCacheTag(heapRegionCacheReplacePtr)   := heapRegionFillAddr(1)
     heapRegionCache(heapRegionCacheReplacePtr)      := heapRegionFillData(1)
     heapRegionCacheReplacePtr := heapRegionCacheReplacePtr + U(1)
+  }
   }
 
   // Centralized Copy2Survivor arbitration: two-slot round-robin.

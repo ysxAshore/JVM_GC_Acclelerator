@@ -6,29 +6,58 @@ import spinal.lib.StreamArbiterFactory
 
 import scala.language.postfixOps
 
-class GCAccTop extends Module with GCTopParameters {
+class GCAccTop(
+    prePopEnabled: Boolean = true,
+    trace2FetchEnabled: Boolean = true,
+    cachesEnabled: Boolean = true,
+    dualSlotEnabled: Boolean = true,
+    copyTraceDecoupled: Boolean = true
+) extends Module with GCTopParameters {
   val io  = new GCAccTopIO
 
-  // 22 = 12 ports through Unaligned adapter + 2 direct GCCopy ports + 1 direct TaskStack port + 6 direct GCFetch ports + 1 direct GCArrayProcess port
-  val LocalMMUIOsNum = 22
+  val AdapterMMUIOsNum = 12
+  val DirectMMUIOsNum = 5 + (if (trace2FetchEnabled) 1 else 0) + (if (prePopEnabled) 4 else 0)
+  val LocalMMUIOsNum = DirectMMUIOsNum + AdapterMMUIOsNum
 
   val gcAop = new GCAop
   val gcCopy = new GCCopy
-  val gcFetch = new GCFetch
-  val gcTrace = new GCTrace
+  val gcFetch = new GCFetch(prePopEnabled, trace2FetchEnabled, cachesEnabled)
+  val gcTrace = new GCTrace(trace2FetchEnabled, cachesEnabled)
   val gcAllocate = new GCAllocate
-  val gcTaskStack = new GCTaskStack
+  val gcTaskStack = new GCTaskStack(prePopEnabled)
   val gcNewGCAlloc = new GCNewGCAlloc
-  val gcOopProcess = new GCOopProcess
+  val gcOopProcess = new GCOopProcess(cachesEnabled, dualSlotEnabled)
   val gcParAllocate = new GCParAllocate
-  val gcArrayProcess = new GCArrayProcess
+  val gcArrayProcess = new GCArrayProcess(cachesEnabled)
   val gcAllocFreeRegion = new GCAllocFreeRegion
-  val gcOopCopy2Survivor = new GCOopCopy2Survivor
-  val gcUnalignedMMUAdapter = Array.fill(LocalMMUIOsNum - 10)(new GCUnalignedMMUAdapter) // - 7(exclude Copy read/write, TaskStack, and GCFetch)
+  val gcOopCopy2Survivor = new GCOopCopy2Survivor(
+    cachesEnabled,
+    dualSlotEnabled,
+    copyTraceDecoupled
+  )
+  val gcUnalignedMMUAdapter = Array.fill(AdapterMMUIOsNum)(new GCUnalignedMMUAdapter)
   val gcLocalMMU = new GCLocalMMU(LocalMMUIOsNum)
   gcUnalignedMMUAdapter.zipWithIndex.foreach{ case(adapter, i) =>
-    gcLocalMMU.io.localMMUIOs(i + 10) <> adapter.io.out
+    gcLocalMMU.io.localMMUIOs(i + DirectMMUIOsNum) <> adapter.io.out
   }
+
+  gcTaskStack.io.Mreq <> gcLocalMMU.io.localMMUIOs(0)
+  gcFetch.io.MainMreq <> gcLocalMMU.io.localMMUIOs(1)
+  var nextDirectMMUIdx = 2
+  if (trace2FetchEnabled) {
+    gcFetch.io.PushMreq <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx)
+    nextDirectMMUIdx += 1
+  }
+  if (prePopEnabled) {
+    gcFetch.io.PreMreq0 <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx)
+    gcFetch.io.PreMreq1 <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx + 1)
+    gcFetch.io.PreMreq2 <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx + 2)
+    gcFetch.io.PreMreq3 <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx + 3)
+    nextDirectMMUIdx += 4
+  }
+  gcArrayProcess.io.Mreq <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx)
+  gcCopy.io.readMReq <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx + 1)
+  gcCopy.io.writeMReq <> gcLocalMMU.io.localMMUIOs(nextDirectMMUIdx + 2)
 
   val task_valid = RegInit(False) // 当前有任务在进行
   val taskStackDone = RegInit(False) // TaskStack 完成缓存
@@ -122,31 +151,41 @@ class GCAccTop extends Module with GCTopParameters {
   gcTaskStack.io.toFetch <> gcFetch.io.toFetch
   gcTaskStack.io.toStack <> gcTrace.io.ToStack
 
-  gcTaskStack.io.Mreq <> gcLocalMMU.io.localMMUIOs(0)
-
   gcTaskStack.io.ConfigIO.config.payload.TaskQueue_Bottom := TaskQueue_Bottom
   gcTaskStack.io.ConfigIO.config.payload.TaskQueue_ElemsBase := TaskQueue_ElemsBase
   gcTaskStack.io.ConfigIO.config.valid := taskStackStart
   gcTaskStack.io.DebugTimeStamp := DebugTimeStamp
 
   // GCFetch
-  gcFetch.io.MainMreq <> gcLocalMMU.io.localMMUIOs(1)
-  gcFetch.io.PushMreq <> gcLocalMMU.io.localMMUIOs(2)
-  gcFetch.io.PreMreq0 <> gcLocalMMU.io.localMMUIOs(3)
-  gcFetch.io.PreMreq1 <> gcLocalMMU.io.localMMUIOs(4)
-  gcFetch.io.PreMreq2 <> gcLocalMMU.io.localMMUIOs(5)
-  gcFetch.io.PreMreq3 <> gcLocalMMU.io.localMMUIOs(6)
-
   gcFetch.io.Fetch2OopProcess <> gcOopProcess.io.Fetch2Process
   gcFetch.io.Fetch2ArrayProcess <> gcArrayProcess.io.Fetch2Process
-  gcFetch.io.Trace2Fetch <> gcTrace.io.Trace2Fetch
+  if (trace2FetchEnabled) {
+    gcFetch.io.Trace2Fetch <> gcTrace.io.Trace2Fetch
+  }
 
   gcFetch.io.gcWriteSrcOopPtr.writeForward.valid := gcOopCopy2Survivor.io.ToFetch.writeForward.valid
   gcFetch.io.gcWriteSrcOopPtr.writeForward.payload := gcOopCopy2Survivor.io.ToFetch.writeForward.payload
 
   gcFetch.io.CopyFwdMain <> gcCopy.io.FwdMain
-  gcFetch.io.CopyFwdPush <> gcCopy.io.FwdPush
-  gcFetch.io.CopyFwdPre  <> gcCopy.io.FwdPre
+  def disableCopyForwardRequest(port: GCCopyForwardPort): Unit = {
+    port.valid := False
+    port.addr := 0
+    port.size := 0
+    port.epoch := 0
+    port.predecodedValid := False
+    port.firstBeatIdx := 0
+    port.firstByteOffset := 0
+  }
+  if (trace2FetchEnabled) {
+    gcFetch.io.CopyFwdPush <> gcCopy.io.FwdPush
+  } else {
+    disableCopyForwardRequest(gcCopy.io.FwdPush)
+  }
+  if (prePopEnabled) {
+    gcFetch.io.CopyFwdPre <> gcCopy.io.FwdPre
+  } else {
+    disableCopyForwardRequest(gcCopy.io.FwdPre)
+  }
   gcFetch.io.CopyState := gcCopy.io.State
   gcFetch.io.CopyDone := gcCopy.io.ToCopy.Done
 
@@ -157,8 +196,6 @@ class GCAccTop extends Module with GCTopParameters {
   gcFetch.io.DebugTimeStamp := DebugTimeStamp
 
   // GCArrayProcess
-  gcArrayProcess.io.Mreq <> gcLocalMMU.io.localMMUIOs(7)
-
   gcArrayProcess.io.gcWriteSrcOopPtr.writeForward.valid := gcOopCopy2Survivor.io.ToFetch.writeForward.valid
   gcArrayProcess.io.gcWriteSrcOopPtr.writeForward.payload := gcOopCopy2Survivor.io.ToFetch.writeForward.payload
 
@@ -170,9 +207,6 @@ class GCAccTop extends Module with GCTopParameters {
   gcArrayProcess.io.DebugTimeStamp := DebugTimeStamp
 
   // gcCopy Copy的Mreq直接连LocalMMU 不需要经过对齐(其实现在的Unaligned对于对齐的也是直连的 也可以连接Unaligned, 这里为了省部件就不连了)
-  gcCopy.io.readMReq <> gcLocalMMU.io.localMMUIOs(8)
-  gcCopy.io.writeMReq <> gcLocalMMU.io.localMMUIOs(9)
-
   // GCOopProcess
   gcOopProcess.io.Mreq0 <> gcUnalignedMMUAdapter(0).io.in
   gcOopProcess.io.Mreq1 <> gcUnalignedMMUAdapter(1).io.in
@@ -352,4 +386,10 @@ class GCAccTop extends Module with GCTopParameters {
 
 object GCAccTopVerilog extends App{
   Config.spinal.generateVerilog(new GCAccTop())
+}
+
+object GCAccTopNonPrePopVerilog extends App {
+  Config.spinal.generateVerilog(
+    new GCAccTop(prePopEnabled = false, trace2FetchEnabled = false)
+  )
 }

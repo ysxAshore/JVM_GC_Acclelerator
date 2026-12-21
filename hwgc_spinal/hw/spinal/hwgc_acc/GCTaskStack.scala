@@ -18,7 +18,7 @@ import scala.language.postfixOps
  *   Push -> 片上栈顶；Pop/PrePop <- TopCache；
  *   SpillOut: 片上栈底 -> JVM queue；ReadBack: JVM queue -> 片上栈底。
  */
-class GCTaskStack extends Module with GCTopParameters with GCParameters with HWParameters {
+class GCTaskStack(prePopEnabled: Boolean = true) extends Module with GCTopParameters with GCParameters with HWParameters {
   val io = new Bundle {
     val toFetch        = master(new GCToFetch) // Pop and PrePop
     val toStack        = slave(new GCToStack)  // Push exclude lastPush
@@ -54,7 +54,7 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
 
   // 按物理stack entry保存PrePop标记, 物理位置被新数据覆盖时必须清零
   // 即使任务被挤出TopCache又重新Refill, 该标记仍可避免同一个任务被重复PrePop
-  val prefetched = Vec.fill(GCTaskStack_Entry)(RegInit(False))
+  lazy val prefetched = Vec.fill(GCTaskStack_Entry)(RegInit(False))
 
   // 环形指针辅助函数
   def stkInc(ptr: UInt, step: UInt): UInt = WrapInc(ptr, GCTaskStack_Entry, step)
@@ -92,7 +92,7 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
 
   val topCacheData       = Vec.fill(TopCacheDepth)(Reg(UInt(GCElementWidth bits)))
   val topCacheIdx        = Vec.fill(TopCacheDepth)(Reg(UInt(stackPtrWidth bits)))
-  val topCachePrefetched = Vec.fill(TopCacheDepth)(RegInit(False))
+  lazy val topCachePrefetched = Vec.fill(TopCacheDepth)(RegInit(False))
   val topCacheCount      = RegInit(U(0, topCacheCountWidth bits))
 
   def cacheOffsetValid(offset: UInt): Bool = offset.resize(topCacheCountWidth) < topCacheCount
@@ -108,10 +108,10 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
   // pushPrePopRem: 记录第一次 Push-follow PrePop 完成后，还有多少个任务需要继续 PrePop
   // pushPrePopOffset: 记录后续 Push-follow PrePop 从哪个 TopCache offset 读取
   //   第一次固定读取offset0 之后从1递增
-  val push_count       = RegInit(U(0, 32 bits))
-  val not_prefetch     = RegInit(False)
-  val pushPrePopRem    = RegInit(U(0, 32 bits))
-  val pushPrePopOffset = RegInit(U(1, topCacheOffsetWidth bits))
+  lazy val push_count       = RegInit(U(0, 32 bits))
+  lazy val not_prefetch     = RegInit(False)
+  lazy val pushPrePopRem    = RegInit(U(0, 32 bits))
+  lazy val pushPrePopOffset = RegInit(U(1, topCacheOffsetWidth bits))
 
   // 状态机状态可见信号
   val inWork = Bool()
@@ -122,7 +122,12 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
   io.toStack.Push.ready := pushCanAccept
 
   // push-follow PrePop 未处理完时禁止普通 Pop，避免新任务的观察次序混乱(Pop会让offset TopCache左移)
-  val popBlockedByPushFollow = (push_count =/= U(0, 32 bits)) || (pushPrePopRem =/= U(0, 32 bits))
+  val popBlockedByPushFollow =
+    if (prePopEnabled) {
+      (push_count =/= U(0, 32 bits)) || (pushPrePopRem =/= U(0, 32 bits))
+    } else {
+      False
+    }
   val popAvailable = !topCacheEmpty // TopCache 不空 即可做Pop操作
   io.toFetch.Pop.valid := inWork && popAvailable && !popBlockedByPushFollow
   io.toFetch.Pop.payload := topCacheData(0) // 每次取bias 0 数据
@@ -131,37 +136,48 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
   val popFire  = io.toFetch.Pop.fire
 
   // 若本周期 Pop 消费了一个刚 Push 的任务，Fetch 看到的 PushCount 同拍减一
-  val pushCountForFetch = Mux(popFire && push_count =/= U(0, 32 bits), push_count - U(1, 32 bits), push_count)
+  val pushCountForFetch =
+    if (prePopEnabled) {
+      Mux(popFire && push_count =/= U(0, 32 bits), push_count - U(1, 32 bits), push_count)
+    } else {
+      U(0, 32 bits)
+    }
   io.toFetch.PushCount := pushCountForFetch
 
   // PrePop 候选选择
   // 普通模式扫描 offset 1..PreFetchScanWindow，offset 0 留给 Pop 选择离栈顶最近且从未 PrePop 的项
   // push-follow模式 按照指定的offset依次选择刚Push的任务
-  val normalCandidates    = Vec(Bool(), PreFetchScanWindow) // 表示第i个候选是否有效
-  val normalCandidateOffs = Vec(UInt(topCacheOffsetWidth bits), PreFetchScanWindow) // 第i个候选对应的TopCache offset
-  for (i <- 1 until PreFetchScanWindow + 1) { // 在 [1, PreFetchScanWindow] 区间内扫描
-    val off = U(i, topCacheOffsetWidth bits)
-    // topCache entry 有效 且 没有被 PrePop过(topCache and hardware_stack)
-    normalCandidates(i - 1) := cacheOffsetValid(off) && !topCachePrefetched(off) && !prefetched(topCacheIdx(off))
-    normalCandidateOffs(i - 1) := off
-  }
-  val normalFirstOH = OHMasking.first(normalCandidates.asBits) // 从小序开始选
-  val normalPrePopOffset = MuxOH(normalFirstOH, normalCandidateOffs)
-
-  // 只要存在刚 Push 的任务，或者 Push-follow 尚未完成，就进入 Push-follow 模式
-  //    第一次Push-follow PrePop pushCountForFetch != 0, offset 取 0 (完成后push_count 会 清 0)
-  //    后续的Push-follow PrePop pushPrePopRem != 0, offset 取 pushPrePopoffset
-  val pushFollowPrePopMode = (pushCountForFetch =/= U(0, 32 bits)) || (pushPrePopRem =/= U(0, 32 bits))
-  val pushFollowOffset = Mux(pushCountForFetch =/= U(0, 32 bits), U(0, topCacheOffsetWidth bits), pushPrePopOffset)
-  val prefetchOffset = Mux(pushFollowPrePopMode, pushFollowOffset, normalPrePopOffset)
-
-  val prefetchHit = Mux(pushFollowPrePopMode, cacheOffsetValid(pushFollowOffset), normalFirstOH.orR)
-
-  // Push/Pop 会移动缓存项，禁止与 PrePop 同拍，避免给移动前后错误的项打标记
-  val prefetchBlockedByStackMove = pushFire || popFire
-  io.toFetch.PrePop.valid := inWork && prefetchHit && !not_prefetch && !prefetchBlockedByStackMove
-  io.toFetch.PrePop.payload := topCacheData(prefetchOffset)
-  val preFire = io.toFetch.PrePop.fire
+  val prefetchOffset = UInt(topCacheOffsetWidth bits)
+  val preFire =
+    if (prePopEnabled) {
+      val normalCandidates = Vec(Bool(), PreFetchScanWindow)
+      val normalCandidateOffs = Vec(UInt(topCacheOffsetWidth bits), PreFetchScanWindow)
+      for (i <- 1 until PreFetchScanWindow + 1) {
+        val off = U(i, topCacheOffsetWidth bits)
+        normalCandidates(i - 1) :=
+          cacheOffsetValid(off) && !topCachePrefetched(off) && !prefetched(topCacheIdx(off))
+        normalCandidateOffs(i - 1) := off
+      }
+      val normalFirstOH = OHMasking.first(normalCandidates.asBits)
+      val normalPrePopOffset = MuxOH(normalFirstOH, normalCandidateOffs)
+      val pushFollowPrePopMode =
+        (pushCountForFetch =/= U(0, 32 bits)) || (pushPrePopRem =/= U(0, 32 bits))
+      val pushFollowOffset =
+        Mux(pushCountForFetch =/= U(0, 32 bits), U(0, topCacheOffsetWidth bits), pushPrePopOffset)
+      prefetchOffset := Mux(pushFollowPrePopMode, pushFollowOffset, normalPrePopOffset)
+      val prefetchHit =
+        Mux(pushFollowPrePopMode, cacheOffsetValid(pushFollowOffset), normalFirstOH.orR)
+      val prefetchBlockedByStackMove = pushFire || popFire
+      io.toFetch.PrePop.valid :=
+        inWork && prefetchHit && !not_prefetch && !prefetchBlockedByStackMove
+      io.toFetch.PrePop.payload := topCacheData(prefetchOffset)
+      io.toFetch.PrePop.fire
+    } else {
+      prefetchOffset := U(0, topCacheOffsetWidth bits)
+      io.toFetch.PrePop.valid := False
+      io.toFetch.PrePop.payload := U(0, GCElementWidth bits)
+      False
+    }
 
   // TopCache Refill: 当 TopCache 没满时，从同步 RAM stack_data 中读取更深的栈元素，并按顺序追加到 TopCache 尾部
   // 由于stack_data.readSync数据在下一拍才能返回, 所以refill是单级流水, 可以做到连续每周期补充一个缓存项
@@ -192,7 +208,8 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
   val refillAppendAllowed = refillRespValid && !pushFire && (popFire || !topCacheFull) // 和refillReq有效要求差不多 都需要禁止Push改变TopCache关系 topCache不能满或者满时同周期有Pop
   val refillAppendData = refillData
   val refillAppendIdx  = refillRespIdx
-  val refillAppendPrefetched = prefetched(refillRespIdx)
+  val refillAppendPrefetched =
+    if (prePopEnabled) prefetched(refillRespIdx) else False
   val refillAppendWillHappen = refillAppendAllowed
 
   // refillOffset = topCacheCount + 本周期是否会 append(如果有append 会占据topCacheCount这个位置 需要往深读一个)
@@ -222,53 +239,50 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
   //   2. TopCache shift / replace / refill append
   //   3. stack_top 更新
   def handleFastPath(): Unit = {
-    // PrePop 标记
-    when(preFire) {
-      topCachePrefetched(prefetchOffset) := True
-      prefetched(topCacheIdx(prefetchOffset)) := True
+    if (prePopEnabled) {
+      when(preFire) {
+        topCachePrefetched(prefetchOffset) := True
+        prefetched(topCacheIdx(prefetchOffset)) := True
 
-      dbg(Seq("PrePop from TopCache, offset=", prefetchOffset,
-        " index=", topCacheIdx(prefetchOffset),
-        " data=", topCacheData(prefetchOffset)
-      ))
-    }
+        dbg(Seq("PrePop from TopCache, offset=", prefetchOffset,
+          " index=", topCacheIdx(prefetchOffset),
+          " data=", topCacheData(prefetchOffset)
+        ))
+      }
 
-    // push_count 从 0 开始, 每一次Push Fire都会增加 但是每一次Pop都会减少
-    val pushCountAfterPush = push_count + pushFire.asUInt.resize(32)
-    val pushCountAfterPop = Mux(
-      popFire && push_count =/= U(0, 32 bits),
-      pushCountAfterPush - U(1, 32 bits),
-      pushCountAfterPush
-    )
+      val pushCountAfterPush = push_count + pushFire.asUInt.resize(32)
+      val pushCountAfterPop = Mux(
+        popFire && push_count =/= U(0, 32 bits),
+        pushCountAfterPush - U(1, 32 bits),
+        pushCountAfterPush
+      )
 
-    push_count := pushCountAfterPop
+      push_count := pushCountAfterPop
 
-    // Push 时 禁止PrePop
-    when(pushFire) {
-      not_prefetch := True
-    }
+      when(pushFire) {
+        not_prefetch := True
+      }
 
-    // LastPush 表示Push已完 可以重新PrePop
-    when(io.toStack.LastPush) {
-      not_prefetch := False
-    }
+      when(io.toStack.LastPush) {
+        not_prefetch := False
+      }
 
-    when(preFire) {
-      // 第一次Push-follow PrePop
-      when(pushCountForFetch =/= U(0, 32 bits)) {
-        val takeNum = Mux(
-          pushCountForFetch > U(PreFetchBufferNum, 32 bits),
-          U(PreFetchBufferNum, 32 bits),
-          pushCountForFetch
-        )
+      when(preFire) {
+        when(pushCountForFetch =/= U(0, 32 bits)) {
+          val takeNum = Mux(
+            pushCountForFetch > U(PreFetchBufferNum, 32 bits),
+            U(PreFetchBufferNum, 32 bits),
+            pushCountForFetch
+          )
 
-        push_count       := U(0, 32 bits)
-        pushPrePopRem    := takeNum - U(1, 32 bits)
-        pushPrePopOffset := U(1, topCacheOffsetWidth bits)
+          push_count       := U(0, 32 bits)
+          pushPrePopRem    := takeNum - U(1, 32 bits)
+          pushPrePopOffset := U(1, topCacheOffsetWidth bits)
 
-      }.elsewhen(pushPrePopRem =/= U(0, 32 bits)) {
-        pushPrePopRem    := pushPrePopRem - U(1, 32 bits)
-        pushPrePopOffset := pushPrePopOffset + U(1, topCacheOffsetWidth bits)
+        }.elsewhen(pushPrePopRem =/= U(0, 32 bits)) {
+          pushPrePopRem    := pushPrePopRem - U(1, 32 bits)
+          pushPrePopOffset := pushPrePopOffset + U(1, topCacheOffsetWidth bits)
+        }
       }
     }
 
@@ -280,8 +294,10 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
 
       topCacheData(0)       := io.toStack.Push.payload
       topCacheIdx(0)        := stack_top
-      topCachePrefetched(0) := False
-      prefetched(stack_top) := False
+      if (prePopEnabled) {
+        topCachePrefetched(0) := False
+        prefetched(stack_top) := False
+      }
 
       dbg(Seq("Push+Pop replace top, index=", stack_top, " push=", io.toStack.Push.payload, " pop=", topCacheData(0)))
 
@@ -294,13 +310,17 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
       for (i <- TopCacheDepth - 1 downto 1) {
         topCacheData(i)       := topCacheData(i - 1)
         topCacheIdx(i)        := topCacheIdx(i - 1)
-        topCachePrefetched(i) := topCachePrefetched(i - 1)
+        if (prePopEnabled) {
+          topCachePrefetched(i) := topCachePrefetched(i - 1)
+        }
       }
 
       topCacheData(0)       := io.toStack.Push.payload
       topCacheIdx(0)        := pushIndex
-      topCachePrefetched(0) := False
-      prefetched(pushIndex) := False
+      if (prePopEnabled) {
+        topCachePrefetched(0) := False
+        prefetched(pushIndex) := False
+      }
 
       when(!topCacheFull) {
         topCacheCount := topCacheCount + U(1, topCacheCountWidth bits)
@@ -317,17 +337,23 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
       for (i <- 0 until TopCacheDepth - 1) {
         topCacheData(i)       := topCacheData(i + 1)
         topCacheIdx(i)        := topCacheIdx(i + 1)
-        topCachePrefetched(i) := topCachePrefetched(i + 1)
+        if (prePopEnabled) {
+          topCachePrefetched(i) := topCachePrefetched(i + 1)
+        }
       }
 
-      topCachePrefetched(TopCacheDepth - 1) := False
+      if (prePopEnabled) {
+        topCachePrefetched(TopCacheDepth - 1) := False
+      }
 
       when(refillAppendAllowed) {
         val insertOff = (topCacheCount - U(1, topCacheCountWidth bits)).resize(topCacheOffsetWidth)
 
         topCacheData(insertOff)       := refillAppendData
         topCacheIdx(insertOff)        := refillAppendIdx
-        topCachePrefetched(insertOff) := refillAppendPrefetched
+        if (prePopEnabled) {
+          topCachePrefetched(insertOff) := refillAppendPrefetched
+        }
 
         // Pop 减 1，refill append 加 1，净效果 count 不变
         topCacheCount := topCacheCount
@@ -350,7 +376,9 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
 
         topCacheData(insertOff)       := refillAppendData
         topCacheIdx(insertOff)        := refillAppendIdx
-        topCachePrefetched(insertOff) := refillAppendPrefetched
+        if (prePopEnabled) {
+          topCachePrefetched(insertOff) := refillAppendPrefetched
+        }
         topCacheCount                 := topCacheCount + U(1, topCacheCountWidth bits)
 
         dbg(Seq("TopCache refill append, offset=", insertOff, " index=", refillAppendIdx, " data=", refillAppendData))
@@ -778,7 +806,9 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
               stkDec(stack_bottom, U(i, stackPtrWidth bits))
 
             stack_data.write(wrPtr, elems(lane.resized))
-            prefetched(wrPtr) := False
+            if (prePopEnabled) {
+              prefetched(wrPtr) := False
+            }
           }
         }
 
@@ -809,7 +839,9 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
 
               topCacheData(i)       := elems(lane.resized)
               topCacheIdx(i)        := cacheIdx
-              topCachePrefetched(i) := False
+              if (prePopEnabled) {
+                topCachePrefetched(i) := False
+              }
             }
           }
 
@@ -1183,12 +1215,14 @@ class GCTaskStack extends Module with GCTopParameters with GCParameters with HWP
     IDLE.whenIsActive {
       io.ConfigIO.config.ready := True
 
-      for (i <- 0 until GCTaskStack_Entry) {
-        prefetched(i) := False
-      }
+      if (prePopEnabled) {
+        for (i <- 0 until GCTaskStack_Entry) {
+          prefetched(i) := False
+        }
 
-      for (i <- 0 until TopCacheDepth) {
-        topCachePrefetched(i) := False
+        for (i <- 0 until TopCacheDepth) {
+          topCachePrefetched(i) := False
+        }
       }
 
       stack_top    := U(0, stackPtrWidth bits)
