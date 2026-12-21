@@ -177,9 +177,8 @@ class GCParAllocate extends Module with GCTopParameters with HWParameters {
         val casData = desired
 
         issueReq(io.MreqMainIml, addr, True, U(8), casData, True, True, issued) { rd =>
-          // val observed = rd(GCElementWidth - 1 downto 0)
-          // when(observed === expected) {
-          when(expected === expected) {
+          val observed = rd(GCElementWidth - 1 downto 0)
+          when(observed === expected) {
             destObjPtr := alloc_top
             actualWordSize := want_to_allocate_r
             busy := False

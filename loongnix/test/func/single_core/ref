@@ -1,18 +1,22 @@
 [0.715s][info][gc,task] GC(0) Using 1 workers of 1 for evacuation
 work start, 49
-CPU 时钟周期数: 276584(ea69-60949-22.0%-4.54)
+CPU 时钟周期数: 276584(ea69-60949-22.0%-4.54) 
+内存利用率: 4.72%(17.06%)
 执行时间: 114290 ns
 [0.925s][info][gc,task] GC(1) Using 1 workers of 1 for evacuation
 work start, 6e
 CPU 时钟周期数: 330666(e5fd-58877-17.8%-5.62)
+内存利用率: 6.56%(29.42%)
 执行时间: 136540 ns
 [0.976s][info][gc,task] GC(2) Using 1 workers of 1 for evacuation
 work start, 45
 CPU 时钟周期数: 33464(1bf8-7480-22.4%-4.47)
+内存利用率: 5.87%(22.01%)
 执行时间: 16980 ns
 [1.057s][info][gc,task] GC(3) Using 1 workers of 1 for evacuation
 work start, 6b
 CPU 时钟周期数: 683544(30cd2-199890-29.2%-3.42)
+内存利用率：5.48%(15.93%)
 执行时间: 277380 ns
 Version: avrora cvs-20131011 (use -p to print nominal benchmark stats)
 [1.171s][info][gc,task] GC(4) Using 1 workers of 1 for full compaction
@@ -20,5 +24,63 @@ Version: avrora cvs-20131011 (use -p to print nominal benchmark stats)
 [12.169s][info][gc,task] GC(5) Using 1 workers of 1 for evacuation
 work start, 4c
 CPU 时钟周期数: 104616(542a-21546-20.6%-4.86)
+内存利用率：5.93%(20.58%)
 执行时间: 46020 ns
 ===== DaCapo 23.11-MR2-chopin avrora PASSED in 11925 msec =====
+
+
+[0.684s][info][gc,task] GC(0) Using 1 workers of 1 for evacuation
+work start, 52
+CPU 时钟周期数: 291842(e5af-61d92-21.1%-4.73)
+内存利用率：7.16%(23.24%)
+执行时间: 120430 ns
+
+[0.912s][info][gc,task] GC(1) Using 1 workers of 1 for evacuation
+work start, 73
+CPU 时钟周期数: 412668(f2ac-6e104-16.8%-5.94)
+内存利用率：7.62%(28.78%)
+执行时间: 165730 ns
+
+[1.043s][info][gc,task] GC(2) Using 1 workers of 1 for evacuation
+work start, 58
+CPU 时钟周期数: 368540(1c5a0-82f34-22.5%-4.44)
+内存利用率：4.71%(20.49%)
+执行时间: 148260 ns
+
+[1.286s][info][gc,task] GC(3) Using 1 workers of 1 for evacuation
+work start, 7f
+CPU 时钟周期数: 724316(35af8-1c42d0-28.7%-3.48)
+内存利用率：6.61%(19.27%)
+执行时间: 302610 ns
+
+Version: batik cvs-20131011 (use -p to print nominal benchmark stats)
+
+[1.892s][info][gc,task] GC(4) Using 1 workers of 1 for full compaction
+
+===== DaCapo 23.11-MR2-chopin batik starting =====
+
+[4.276s][info][gc,task] GC(5) Using 1 workers of 1 for evacuation
+work start, 65
+CPU 时钟周期数: 584920(28a4f-14bc21-25.2%-3.97)
+内存利用率：5.19%(16.31%)
+执行时间: 244560 ns
+
+[6.841s][info][gc,task] GC(6) Using 1 workers of 1 for evacuation
+work start, 91
+CPU 时钟周期数: 931624(42dd8-24b8a6-26.7%-3.74)
+内存利用率：7.87%(24.53%)
+执行时间: 391520 ns
+
+[9.237s][info][gc,task] GC(7) Using 1 workers of 1 for evacuation
+work start, 6d
+CPU 时钟周期数: 1045320(4c9a2-31d8f0-30.0%-3.33)
+内存利用率：7.68%(22.79%)
+执行时间: 438670 ns
+
+[11.684s][info][gc,task] GC(8) Using 1 workers of 1 for evacuation
+work start, 82
+CPU 时钟周期数: 1238840(5d2f4-3a9c80-29.9%-3.34)
+内存利用率：6.54%(16.62%)
+执行时间: 518930 ns
+
+===== DaCapo 23.11-MR2-chopin batik PASSED in 13842 msec =====
