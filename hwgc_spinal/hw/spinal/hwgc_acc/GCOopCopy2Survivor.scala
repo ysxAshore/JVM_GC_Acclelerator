@@ -70,7 +70,11 @@ case class CopySurvivorSlotCtx() extends Bundle with GCTopParameters {
   val runtime = CopySurvivorSlotRuntime()
 }
 
-class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters with GCParameters {
+class GCOopCopy2Survivor(
+    cachesEnabled: Boolean = true,
+    dualSlotEnabled: Boolean = true,
+    copyTraceDecoupled: Boolean = true
+) extends Module with HWParameters with GCTopParameters with GCParameters {
   val io = new Bundle {
     val Mreq0 = master(new LocalMMUIO)
     val Mreq1 = master(new LocalMMUIO)
@@ -168,6 +172,10 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
 
   val destAttrRegionValid = RegInit(False)
   val destAttrRegionCache = RegInit(U(0, 32 bits))
+  if (!cachesEnabled) {
+    destAttrRegionValid.allowUnsetRegToAvoidLatch()
+    destAttrRegionCache.allowUnsetRegToAvoidLatch()
+  }
 
   val plabCacheBuffer = Vec.fill(2)(RegInit(U(0, GCElementWidth bits)))
   val plabCacheBufferPtr = Vec.fill(2)(RegInit(U(0, GCElementWidth bits)))
@@ -214,6 +222,14 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
   val klassCachePtr = Vec.fill(KlassCacheEntries)(RegInit(U(0, GCElementWidth bits)))
   val klassCacheKidLh = Vec.fill(KlassCacheEntries)(RegInit(U(0, GCElementWidth bits)))
   val klassCacheReplacePtr = RegInit(U(0, log2Up(KlassCacheEntries) bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until KlassCacheEntries) {
+      klassCacheValid(i).allowUnsetRegToAvoidLatch()
+      klassCachePtr(i).allowUnsetRegToAvoidLatch()
+      klassCacheKidLh(i).allowUnsetRegToAvoidLatch()
+    }
+    klassCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
 
   val klassLookupPtr = Vec.fill(2)(UInt(GCElementWidth bits))
   val klassCacheHit = Vec.fill(2)(Bool())
@@ -222,13 +238,18 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
   for (i <- 0 until 2) {
     klassLookupPtr(i) := lookupKlassPtrOf(i)
 
-    val hitVec = Vec.fill(KlassCacheEntries)(Bool())
-    for (j <- 0 until KlassCacheEntries) {
-      hitVec(j) := klassCacheValid(j) && klassCachePtr(j) === klassLookupPtr(i)
-    }
+    if (cachesEnabled) {
+      val hitVec = Vec.fill(KlassCacheEntries)(Bool())
+      for (j <- 0 until KlassCacheEntries) {
+        hitVec(j) := klassCacheValid(j) && klassCachePtr(j) === klassLookupPtr(i)
+      }
 
-    klassCacheHit(i) := hitVec.orR
-    klassCacheHitIndex(i) := OHToUInt(hitVec.asBits)
+      klassCacheHit(i) := hitVec.orR
+      klassCacheHitIndex(i) := OHToUInt(hitVec.asBits)
+    } else {
+      klassCacheHit(i) := False
+      klassCacheHitIndex(i) := 0
+    }
   }
 
   // Shared fill requests
@@ -364,14 +385,26 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
     dbg(Seq("Finish slot", i.toString))
   }
 
-  val hasFreeSlot = !slotValid(0) || !slotValid(1)
+  val hasFreeSlot = if (dualSlotEnabled) {
+    !slotValid(0) || !slotValid(1)
+  } else {
+    !slotValid(0)
+  }
   io.ToCopySurvivor.cmd.ready := hasFreeSlot
 
   when(io.ToCopySurvivor.cmd.fire) {
-    when(!slotValid(0)) {
-      allocSlot(0)
-    } otherwise {
-      allocSlot(1)
+    if (dualSlotEnabled) {
+      when(!slotValid(0)) {
+        allocSlot(0)
+      } otherwise {
+        allocSlot(1)
+      }
+    } else {
+      when(!slotValid(0)) {
+        allocSlot(0)
+      } otherwise {
+        allocSlot(1)
+      }
     }
   }
 
@@ -398,8 +431,8 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
 
       val DECIDE_FORWARD_PTR = new State
 
-      // Copy 发出后，在一个状态里并行推进 header write / Trace / completion wait。
-      // Trace 的仲裁仍然由 copyIssued 硬门控，因此不会早于 Copy.cmd.fire。
+      // Copy 发出后，在一个状态里推进 header write、Trace 和完成等待。
+      // copyTraceDecoupled=false 时，Trace 额外等待 copyDone。
       val RUN_COPY_TRACE = new State
 
       val READ_BOTTOM_HARD_END = new State
@@ -497,9 +530,11 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
             slotCtx(i).runtime.lh := lhVal
             slotCtx(i).runtime.kid := kidVal
 
-            klassFillValid(i) := True
-            klassFillPtr(i) := newKlassPtr
-            klassFillKidLh(i) := rd(63 downto 0)
+            if (cachesEnabled) {
+              klassFillValid(i) := True
+              klassFillPtr(i) := newKlassPtr
+              klassFillKidLh(i) := rd(63 downto 0)
+            }
 
             getLhKidResp(lhVal, kidVal)
           }
@@ -530,7 +565,8 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
         val cachedDestAttr = Mux(highSelected, destAttrRegionCache(31 downto 16), destAttrRegionCache(15 downto 0)).resize(16)
         val cachedPlabIdx = Mux(highSelected, destAttrRegionCache(31 downto 24), destAttrRegionCache(15 downto 8)).resize(1)
 
-        when(!destAttrRegionValid) {
+        val destAttrCacheHit = if (cachesEnabled) destAttrRegionValid else False
+        when(!destAttrCacheHit) {
           issueDirectRead(m, destAttrBase, U(4), AGE_DECIDE) { rd =>
             slotCtx(i).runtime.destAttrPtr := destAttrBase + Mux(highSelected, U(2), U(0))
             slotCtx(i).runtime.destRegionAttr := Mux(highSelected, rd(31 downto 16), rd(15 downto 0))
@@ -748,8 +784,7 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
         val memoryPostDone = slotCtx(i).runtime.writeDestOopPtrDone &&
           (!needMonitorUpdate || slotCtx(i).runtime.monitorUpdateDone)
 
-        // 关键约束保持不变：
-        // copyIssued 只在 ToCopy.cmd.fire 时置位，所以 Trace 仍只能在 Copy 真正发出后的下一拍或更晚发出。
+        // copyIssued 只在 ToCopy.cmd.fire 时置位；关闭解耦时，wantTrace 还会等待 copyDone。
         //
         // Mreq 优化：
         // 不再等待 Trace issued 才做 monitor 更新。Copy fire 后，Mreq 连续执行
@@ -949,6 +984,7 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
   val grantKlassFill0 = klassFillValid(0)
   val grantKlassFill1 = !klassFillValid(0) && klassFillValid(1)
 
+  if (cachesEnabled) {
   when(grantKlassFill0 || grantKlassFill1) {
     val fillPtr = Mux(grantKlassFill0, klassFillPtr(0), klassFillPtr(1))
     val fillKidLh = Mux(grantKlassFill0, klassFillKidLh(0), klassFillKidLh(1))
@@ -968,6 +1004,7 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
 
     destAttrRegionValid := True
     destAttrRegionCache := fillData
+  }
   }
 
   // PLAB refill-start arbitration
@@ -1149,8 +1186,10 @@ class GCOopCopy2Survivor extends Module with HWParameters with GCTopParameters w
 
   for (i <- 0 until 2) {
     // copyIssued 只在 ToCopy.cmd.fire 时置位，因此 Trace 绝不会早于 Copy 请求真正发出。
+    val copyReadyForTrace = if (copyTraceDecoupled) True else slotCtx(i).runtime.copyDone
     wantTrace(i) := slotValid(i) && slotIsRunCopyTrace(i) && slotCtx(i).runtime.copyIssued &&
-        !slotCtx(i).runtime.traceIssued && slotCtx(i).runtime.kid =/= U(TypeArrayKlassID, 32 bits)
+        copyReadyForTrace && !slotCtx(i).runtime.traceIssued &&
+        slotCtx(i).runtime.kid =/= U(TypeArrayKlassID, 32 bits)
   }
 
   val grantTrace0 = !traceBusy && wantTrace(0) && (!wantTrace(1) || olderSlot === U(0, 1 bits))

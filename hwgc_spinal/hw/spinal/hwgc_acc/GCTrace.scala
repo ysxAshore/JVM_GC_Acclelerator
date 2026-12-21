@@ -7,13 +7,16 @@ import spinal.lib.fsm._
 
 import scala.language.postfixOps
 
-class GCTrace extends Module with GCTopParameters with GCParameters with HWParameters {
+class GCTrace(
+    trace2FetchEnabled: Boolean = true,
+    cachesEnabled: Boolean = true
+) extends Module with GCTopParameters with GCParameters with HWParameters {
   val io = new Bundle {
     val Mreq           = master(new LocalMMUIO)
     val ToAop          = master(new GCToAop)
     val ToTrace        = slave(new GCToTrace)
     val ToStack        = master(new GCToStack)
-    val Trace2Fetch    = master Stream UInt(GCElementWidth bits)
+    val Trace2Fetch = if (trace2FetchEnabled) master Stream UInt(GCElementWidth bits) else null
     val ConfigIO       = slave(new GCTraceConfigIO)
     val DebugTimeStamp = in UInt(64 bits)
   }
@@ -26,10 +29,12 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
 
   io.ToStack.Push.valid := False
   io.ToStack.Push.payload.clearAll()
-  io.ToStack.LastPush := io.Trace2Fetch.fire
+  io.ToStack.LastPush := False
 
-  io.Trace2Fetch.valid := False
-  io.Trace2Fetch.payload.clearAll()
+  if (trace2FetchEnabled) {
+    io.Trace2Fetch.valid := False
+    io.Trace2Fetch.payload.clearAll()
+  }
 
   val Kid               = RegInit(U(0, 32 bits))
   val OopType           = RegInit(U(0, GCOopTypeWidth bits))
@@ -111,11 +116,20 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
   val klassCacheStartMap = Vec(Reg(UInt(GCElementWidth bits)) init 0, KlassCacheEntries)
   val klassCacheEndMap = Vec(Reg(UInt(GCElementWidth bits)) init 0, KlassCacheEntries)
   val klassCacheHitVec = Vec(Bool(), KlassCacheEntries)
+  if (!cachesEnabled) {
+    for (i <- 0 until KlassCacheEntries) {
+      klassCacheValid(i).allowUnsetRegToAvoidLatch()
+      klassCachePtr(i).allowUnsetRegToAvoidLatch()
+      klassCacheVtable(i).allowUnsetRegToAvoidLatch()
+      klassCacheStartMap(i).allowUnsetRegToAvoidLatch()
+      klassCacheEndMap(i).allowUnsetRegToAvoidLatch()
+    }
+  }
 
   for (i <- 0 until KlassCacheEntries) {
     klassCacheHitVec(i) := klassCacheValid(i) && klassCachePtr(i) === KlassPtr
   }
-  val klassCacheHit = klassCacheHitVec.orR
+  val klassCacheHit = if (cachesEnabled) klassCacheHitVec.orR else False
   val klassCacheHitIndex = OHToUInt(klassCacheHitVec.asBits)
   val klassCacheReplacePtr = RegInit(U(0, KlassCacheIndexWidth bits))
 
@@ -126,13 +140,20 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
   val humRegionCacheValid = Vec(RegInit(False), HumRegionCacheEntries)
   val humRegionCacheTag = Vec(Reg(UInt(32 bits)) init 0, HumRegionCacheEntries)
   val humRegionCacheReplacePtr = RegInit(U(0, HumRegionCacheIndexWidth bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until HumRegionCacheEntries) {
+      humRegionCacheValid(i).allowUnsetRegToAvoidLatch()
+      humRegionCacheTag(i).allowUnsetRegToAvoidLatch()
+    }
+    humRegionCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
   val regionLookup = ((heapOop - (io.ConfigIO.HeapRegionBias << io.ConfigIO.HeapRegionShiftBy(4 downto 0))) >> io.ConfigIO.LogOfHRGrainBytes).resize(32)
   val humRegionHitVec = Vec(Bool(), HumRegionCacheEntries)
 
   for (i <- 0 until HumRegionCacheEntries) {
     humRegionHitVec(i) := humRegionCacheValid(i) && humRegionCacheTag(i) === regionLookup
   }
-  val humRegionHit = humRegionHitVec.orR
+  val humRegionHit = if (cachesEnabled) humRegionHitVec.orR else False
 
   // Region attribute cache
   private val RegionAttrCacheEntries    = 8
@@ -142,6 +163,14 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
   val regionAttrCacheTag = Vec(Reg(UInt(MMUAddrWidth bits)) init 0, RegionAttrCacheEntries)
   val regionAttrCache = Vec(Reg(UInt(16 bits)) init 0, RegionAttrCacheEntries)
   val regionAttrCacheReplacePtr = RegInit(U(0, RegionAttrCacheIndexWidth bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until RegionAttrCacheEntries) {
+      regionAttrCacheValid(i).allowUnsetRegToAvoidLatch()
+      regionAttrCacheTag(i).allowUnsetRegToAvoidLatch()
+      regionAttrCache(i).allowUnsetRegToAvoidLatch()
+    }
+    regionAttrCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
   val decodedRawHeapOop = Mux(io.ConfigIO.UseCompressedOops,
     (io.ConfigIO.CompressedOopBase + (rawHeapOop << io.ConfigIO.CompressedOopShift)).resize(GCElementWidth),
     rawHeapOop
@@ -152,13 +181,18 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
   for (i <- 0 until RegionAttrCacheEntries) {
     regionAttrHitVec(i) := regionAttrCacheValid(i) && regionAttrCacheTag(i) === regionAttrAddrLookup
   }
-  val regionAttrHit = regionAttrHitVec.orR
+  val regionAttrHit = if (cachesEnabled) regionAttrHitVec.orR else False
   val regionAttrHitIndex = OHToUInt(regionAttrHitVec.asBits)
 
   // 32-byte oop read window
   val heapWindowValid = RegInit(False)
   val heapWindowData = RegInit(U(0, MMUDataWidth bits))
   val heapWindowAddr = RegInit(U(0, MMUAddrWidth bits))
+  if (!cachesEnabled) {
+    heapWindowValid.allowUnsetRegToAvoidLatch()
+    heapWindowData.allowUnsetRegToAvoidLatch()
+    heapWindowAddr.allowUnsetRegToAvoidLatch()
+  }
 
   val oopStride = Mux(io.ConfigIO.UseCompressedOops, U(4), U(8))
   val objArrayHeaderSize = Mux(io.ConfigIO.UseCompressedKlassPointers, U(16), U(24))
@@ -252,9 +286,11 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
     def issueWindowRead(address: UInt): Unit = {
 
       issueReq(io.Mreq, address, False, U(32), U(0), True, False, issued) { readData =>
-        heapWindowAddr := address
-        heapWindowData := readData
-        heapWindowValid := True
+        if (cachesEnabled) {
+          heapWindowAddr := address
+          heapWindowData := readData
+          heapWindowValid := True
+        }
 
         consumeWindow(address, readData)
       }
@@ -303,8 +339,10 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
         refFieldIndex := 0
         remainCount := 0
 
-        heapWindowValid := False
-        heapWindowAddr := 0
+        if (cachesEnabled) {
+          heapWindowValid := False
+          heapWindowAddr := 0
+        }
 
         issued := False
 
@@ -399,12 +437,14 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
         val newStartMap = (KlassPtr + U(464) + ((vtableLen + oopMapOffset) << U(3))).resize(GCElementWidth)
         val newEndMap = (KlassPtr + U(464) + ((vtableLen + oopMapOffset + oopMapCount) << U(3))).resize(GCElementWidth)
 
-        klassCacheValid(klassCacheReplacePtr) := True
-        klassCachePtr(klassCacheReplacePtr) := KlassPtr
-        klassCacheVtable(klassCacheReplacePtr) := vtableLen
-        klassCacheStartMap(klassCacheReplacePtr) := newStartMap
-        klassCacheEndMap(klassCacheReplacePtr) := newEndMap
-        klassCacheReplacePtr := klassCacheReplacePtr + 1
+        if (cachesEnabled) {
+          klassCacheValid(klassCacheReplacePtr) := True
+          klassCachePtr(klassCacheReplacePtr) := KlassPtr
+          klassCacheVtable(klassCacheReplacePtr) := vtableLen
+          klassCacheStartMap(klassCacheReplacePtr) := newStartMap
+          klassCacheEndMap(klassCacheReplacePtr) := newEndMap
+          klassCacheReplacePtr := klassCacheReplacePtr + 1
+        }
 
         startMap := newStartMap
         endMap := newEndMap
@@ -481,7 +521,7 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
         resumePoint := ResumePoint.Forward
         goto(READ_OOP)
       } otherwise {
-        heapWindowValid := False
+        if (cachesEnabled) heapWindowValid := False
         goto(FINISH)
       }
     }
@@ -496,14 +536,19 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
         resumePoint := ResumePoint.Backward
         goto(READ_OOP)
       } otherwise {
-        heapWindowValid := False
+        if (cachesEnabled) heapWindowValid := False
         goto(SCAN_OOP_MAP)
       }
     }
 
     READ_OOP.whenIsActive {
       val alignedBase = src & ~U(31, src.getWidth bits)
-      val cacheHit = heapWindowValid && src >= heapWindowAddr && src < heapWindowAddr + LineBytesNum
+      val cacheHit =
+        if (cachesEnabled) {
+          heapWindowValid && src >= heapWindowAddr && src < heapWindowAddr + LineBytesNum
+        } else {
+          False
+        }
       val offsetInAlignedWindow = src - alignedBase
       val index32 = (offsetInAlignedWindow >> 2).resize(4 bits)
       val index64 = (offsetInAlignedWindow >> 3).resize(3 bits)
@@ -534,14 +579,18 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
         shiftedBase := Mux(io.ConfigIO.UseCompressedOops, src - U(28, src.getWidth bits), src - U(24, src.getWidth bits))
       }
 
-      when(cacheHit) {
-        consumeWindow(heapWindowAddr, heapWindowData)
-      } elsewhen (remainCount === U(1)) {
+      if (cachesEnabled) {
+        when(cacheHit) {
+          consumeWindow(heapWindowAddr, heapWindowData)
+        } elsewhen (remainCount === U(1)) {
+          issueElementRead(src)
+        } elsewhen (remainCount <= alignedCoverage.resize(32)) {
+          issueWindowRead(alignedBase)
+        } otherwise {
+          issueWindowRead(shiftedBase)
+        }
+      } else {
         issueElementRead(src)
-      } elsewhen (remainCount <= alignedCoverage.resize(32)) {
-        issueWindowRead(alignedBase)
-      } otherwise {
-        issueWindowRead(shiftedBase)
       }
     }
 
@@ -562,10 +611,12 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
           heapOop := decodedRawHeapOop
           regionAttr := loadedAttr
 
-          regionAttrCacheValid(regionAttrCacheReplacePtr) := True
-          regionAttrCacheTag(regionAttrCacheReplacePtr) := regionAttrAddrLookup
-          regionAttrCache(regionAttrCacheReplacePtr) := loadedAttr
-          regionAttrCacheReplacePtr := regionAttrCacheReplacePtr + 1
+          if (cachesEnabled) {
+            regionAttrCacheValid(regionAttrCacheReplacePtr) := True
+            regionAttrCacheTag(regionAttrCacheReplacePtr) := regionAttrAddrLookup
+            regionAttrCache(regionAttrCacheReplacePtr) := loadedAttr
+            regionAttrCacheReplacePtr := regionAttrCacheReplacePtr + 1
+          }
         }
       }
     }
@@ -583,9 +634,11 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
         issueReq(io.Mreq, candidateAddress, False, U(1), U(0), True, False, issued) { readData =>
           val lookedUpRegion = regionLookup
 
-          humRegionCacheValid(humRegionCacheReplacePtr) := True
-          humRegionCacheTag(humRegionCacheReplacePtr) := lookedUpRegion
-          humRegionCacheReplacePtr := humRegionCacheReplacePtr + 1
+          if (cachesEnabled) {
+            humRegionCacheValid(humRegionCacheReplacePtr) := True
+            humRegionCacheTag(humRegionCacheReplacePtr) := lookedUpRegion
+            humRegionCacheReplacePtr := humRegionCacheReplacePtr + 1
+          }
 
           region := lookedUpRegion
 
@@ -623,16 +676,32 @@ class GCTrace extends Module with GCTopParameters with GCParameters with HWParam
     }
 
     FINISH.whenIsActive {
-      when(pendingPushValid) {
-        io.Trace2Fetch.valid := True
-        io.Trace2Fetch.payload := pendingPushPayload
+      if (trace2FetchEnabled) {
+        when(pendingPushValid) {
+          io.Trace2Fetch.valid := True
+          io.Trace2Fetch.payload := pendingPushPayload
 
-        when(io.Trace2Fetch.fire) {
-          pendingPushValid := False
+          when(io.Trace2Fetch.fire) {
+            io.ToStack.LastPush := True
+            pendingPushValid := False
+            finishTask()
+          }
+        } otherwise {
           finishTask()
         }
-      } otherwise {
-        finishTask()
+      } else {
+        when(pendingPushValid) {
+          io.ToStack.Push.valid := True
+          io.ToStack.Push.payload := pendingPushPayload
+
+          when(io.ToStack.Push.fire) {
+            io.ToStack.LastPush := True
+            pendingPushValid := False
+            finishTask()
+          }
+        } otherwise {
+          finishTask()
+        }
       }
     }
   }

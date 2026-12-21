@@ -91,27 +91,31 @@ case class GcFetchData() extends Bundle with GCTopParameters with GCParameters w
 //     2. 部分命中              — 合并 buffer 数据和 MMU 响应
 //     3. stall               — 数据正在传输中，等待 Copy 完成
 // ============================================================================
-class GCFetch extends Module with HWParameters with GCTopParameters with GCParameters {
+class GCFetch(
+    prePopEnabled: Boolean = true,
+    trace2FetchEnabled: Boolean = true,
+    cachesEnabled: Boolean = true
+) extends Module with HWParameters with GCTopParameters with GCParameters {
   val io = new Bundle {
     // Main / Push / Pre0~3 全部直接连接 GCLocalMMU。
     // GCFetch 内部负责所有 read 的 Line 对齐和 Response 恢复。
     val MainMreq = master(new LocalMMUIO)
-    val PushMreq = master(new LocalMMUIO)
+    val PushMreq = if (trace2FetchEnabled) master(new LocalMMUIO) else null
 
     // 4 条独立 Prefetch MMU 通道，每个 prefetch worker 独占一条。
     // 这四条端口直接连接 GCLocalMMU，不再经过 GCUnalignedMMUAdapter。
     // GCFetch 内部负责 Line 对齐、Response shift 和跨 Line 拼接。
-    val PreMreq0 = master(new LocalMMUIO)
-    val PreMreq1 = master(new LocalMMUIO)
-    val PreMreq2 = master(new LocalMMUIO)
-    val PreMreq3 = master(new LocalMMUIO)
+    val PreMreq0 = if (prePopEnabled) master(new LocalMMUIO) else null
+    val PreMreq1 = if (prePopEnabled) master(new LocalMMUIO) else null
+    val PreMreq2 = if (prePopEnabled) master(new LocalMMUIO) else null
+    val PreMreq3 = if (prePopEnabled) master(new LocalMMUIO) else null
 
     // 与 TaskStack 的接口：
     //   Pop    — 主消费端口，mainFsm 从此获取待处理任务
     //   PrePop — 预取端口，preFsm 从此提前获取未来任务
     val toFetch          = slave(new GCToFetch)
     val gcWriteSrcOopPtr = slave(new GCWriteSrcOopPtr) // Copy2Survivor 写入 srcOopPtr 的转发通知（用于 MarkWord 缓存更新）
-    val Trace2Fetch      = slave Stream UInt(GCElementWidth bits) // GCTrace 实时推送的任务流（优先级高于 Pop）
+    val Trace2Fetch = if (trace2FetchEnabled) slave Stream UInt(GCElementWidth bits) else null
     val CopyDone         = in Bool()
     val CopyState        = in(GCCopyPublicState()) // Copy 模块当前事务的公共状态（用于计算转发地址范围）
 
@@ -119,8 +123,8 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
     //   valid/addr/size/epoch — Fetch 发出查询
     //   stall/mask/data       — Copy 返回结果
     val CopyFwdMain = master(GCCopyForwardPort())
-    val CopyFwdPush = master(GCCopyForwardPort())
-    val CopyFwdPre  = master(GCCopyForwardPort())
+    val CopyFwdPush = if (trace2FetchEnabled) master(GCCopyForwardPort()) else null
+    val CopyFwdPre  = if (prePopEnabled) master(GCCopyForwardPort()) else null
 
     val Fetch2ArrayProcess = master(new GCToProcessUnit)
     val Fetch2OopProcess   = master(new GCToProcessUnit)
@@ -270,24 +274,26 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   }
 
   clearMreq(io.MainMreq)
-  clearMreq(io.PushMreq)
-  clearMreq(io.PreMreq0)
-  clearMreq(io.PreMreq1)
-  clearMreq(io.PreMreq2)
-  clearMreq(io.PreMreq3)
+  if (trace2FetchEnabled) clearMreq(io.PushMreq)
+  if (prePopEnabled) {
+    clearMreq(io.PreMreq0)
+    clearMreq(io.PreMreq1)
+    clearMreq(io.PreMreq2)
+    clearMreq(io.PreMreq3)
+  }
 
   // Scala 侧静态数组，仅用于 generate-time 的 for 循环。
   // worker i 永远绑定 PreMreq{i}。
-  val preMreqs = Seq(
-    io.PreMreq0,
-    io.PreMreq1,
-    io.PreMreq2,
-    io.PreMreq3
-  )
+  val preMreqs =
+    if (prePopEnabled) {
+      Seq(io.PreMreq0, io.PreMreq1, io.PreMreq2, io.PreMreq3)
+    } else {
+      Seq.empty
+    }
 
   io.toFetch.Pop.ready    := False
   io.toFetch.PrePop.ready := False
-  io.Trace2Fetch.ready    := False
+  if (trace2FetchEnabled) io.Trace2Fetch.ready := False
 
   def clearCopyFwd(port: GCCopyForwardPort): Unit = {
     port.valid           := False
@@ -300,8 +306,8 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   }
 
   clearCopyFwd(io.CopyFwdMain)
-  clearCopyFwd(io.CopyFwdPush)
-  clearCopyFwd(io.CopyFwdPre)
+  if (trace2FetchEnabled) clearCopyFwd(io.CopyFwdPush)
+  if (prePopEnabled) clearCopyFwd(io.CopyFwdPre)
 
   io.Fetch2ArrayProcess.clearOut()
   io.Fetch2OopProcess.clearOut()
@@ -426,7 +432,8 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   ).resize(LineBytesNumBitSize)
 
   val main_data = RegInit(GcFetchData().getZero)
-  val push_data = RegInit(GcFetchData().getZero)
+  lazy val push_data = RegInit(GcFetchData().getZero)
+  if (trace2FetchEnabled) push_data
 
   // ============================================================================
   // Main / Push direct-Line read metadata
@@ -482,6 +489,14 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   )
   val oopLineCacheReplacePtr =
     RegInit(U(0, OopLineCacheIdxWidth bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until OopLineCacheEntries) {
+      oopLineCacheValid(i).allowUnsetRegToAvoidLatch()
+      oopLineCacheTag(i).allowUnsetRegToAvoidLatch()
+      oopLineCacheData(i).allowUnsetRegToAvoidLatch()
+    }
+    oopLineCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
 
   def lookupOopLineCache(lineAddr: UInt): (Bool, UInt) = {
     val hitVec = Bits(OopLineCacheEntries bits)
@@ -530,7 +545,8 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   // 这样不需要 waiter bitmap，也不会因为同时 4 个 worker miss 同一 Line
   // 而重复产生 4 次 LLC read。
   // ============================================================================
-  val OopPendingNum      = 6
+  val OopPendingNum      =
+    if (prePopEnabled) 6 else if (trace2FetchEnabled) 2 else 1
   val OopPendingIdxWidth = log2Up(OopPendingNum)
 
   val oopPendingValid = Vec.fill(OopPendingNum)(RegInit(False))
@@ -541,6 +557,14 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   val oopPendingLineData = Vec.fill(OopPendingNum)(
     RegInit(U(0, MMUDataWidth bits))
   )
+  if (!cachesEnabled) {
+    for (i <- 0 until OopPendingNum) {
+      oopPendingValid(i).allowUnsetRegToAvoidLatch()
+      oopPendingReady(i).allowUnsetRegToAvoidLatch()
+      oopPendingLineAddr(i).allowUnsetRegToAvoidLatch()
+      oopPendingLineData(i).allowUnsetRegToAvoidLatch()
+    }
+  }
 
   def lookupOopPending(lineAddr: UInt): Bool = {
     val hitVec = Bits(OopPendingNum bits)
@@ -610,7 +634,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   //   2. preFsm 完成 OOP+MW 读取 → preBufDone[buf_work] = True
   //   3. mainFsm Pop 到已完成条目 → 从 buf_bottom 取出，buf_count--
   // ============================================================================
-  val preBuf = Vec.fill(PreFetchBufferNum)(RegInit(GcFetchData().getZero))
+  lazy val preBuf = Vec.fill(PreFetchBufferNum)(RegInit(GcFetchData().getZero))
 
   // preBufValid:
   //   False -> FREE，allocator 可以重新分配
@@ -620,15 +644,15 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   // preBufDone:
   //   valid=1, done=0 -> INFLIGHT
   //   valid=1, done=1 -> READY，等待 Main 消费
-  val preBufValid = Vec.fill(PreFetchBufferNum)(RegInit(False))
-  val preBufDone  = Vec.fill(PreFetchBufferNum)(RegInit(False))
+  lazy val preBufValid = Vec.fill(PreFetchBufferNum)(RegInit(False))
+  lazy val preBufDone  = Vec.fill(PreFetchBufferNum)(RegInit(False))
 
-  val buf_top = RegInit(U(0, PreFetchBufferWidth bits))
-  val buf_bottom = RegInit(U(0, PreFetchBufferWidth bits))
-  val buf_count = RegInit(U(0, PreFetchBufferWidth + 1 bits))
+  lazy val buf_top = RegInit(U(0, PreFetchBufferWidth bits))
+  lazy val buf_bottom = RegInit(U(0, PreFetchBufferWidth bits))
+  lazy val buf_count = RegInit(U(0, PreFetchBufferWidth + 1 bits))
 
-  val buf_capacity = U(PreFetchBufferNum, PreFetchBufferWidth + 1 bits)
-  val buf_free = buf_capacity - buf_count
+  lazy val buf_capacity = U(PreFetchBufferNum, PreFetchBufferWidth + 1 bits)
+  lazy val buf_free = buf_capacity - buf_count
 
 
   // pushFollowRem — Push-follow 模式下剩余待 PrePop 的任务数
@@ -641,7 +665,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   //   Normal 模式：PushCount==0 且 pushFollowRem==0，新 PrePop 追加到 buf_top
   //   Push-follow 模式：PushCount!=0 或 pushFollowRem!=0，新 Push 的任务插入到
   //                     buf_bottom 之前，优先被 mainFsm 消费
-  val pushFollowRem = RegInit(U(0, 32 bits))
+  lazy val pushFollowRem = RegInit(U(0, 32 bits))
 
   def bufInc(ptr: UInt, step: UInt): UInt = WrapInc(ptr, PreFetchBufferNum, step).resize(PreFetchBufferWidth)
   def bufDec(ptr: UInt, step: UInt): UInt = WrapDec(ptr, PreFetchBufferNum, step).resize(PreFetchBufferWidth)
@@ -676,9 +700,23 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   // mainFsm Pop 到预取条目但 worker 尚未完成时，锁存“具体 slot + task”。
   // 后续不能继续用实时 buf_bottom 作为唯一依据，否则 buf_bottom/slot 被其它
   // 控制路径修改时可能消费到另一个 generation 的数据。
-  val waitForPrefetch = RegInit(False)
-  val waitPrefetchSlot = RegInit(U(0, PreFetchBufferWidth bits))
-  val waitPrefetchTask = RegInit(U(0, GCElementWidth bits))
+  lazy val waitForPrefetch = RegInit(False)
+  lazy val waitPrefetchSlot = RegInit(U(0, PreFetchBufferWidth bits))
+  lazy val waitPrefetchTask = RegInit(U(0, GCElementWidth bits))
+  if (prePopEnabled) {
+    preBuf
+    preBufValid
+    preBufDone
+    buf_top
+    buf_bottom
+    buf_count
+    buf_capacity
+    buf_free
+    pushFollowRem
+    waitForPrefetch
+    waitPrefetchSlot
+    waitPrefetchTask
+  }
 
   // ============================================================================
   // MarkWord 转发缓存（Forwarding Cache）
@@ -702,34 +740,52 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   val fwdCacheObj = Vec.fill(ForwardCacheEntries)(RegInit(U(0, GCElementWidth bits)))
   val fwdCacheValue = Vec.fill(ForwardCacheEntries)(RegInit(U(0, GCElementWidth bits)))
   val fwdCacheReplacePtr = RegInit(U(0, log2Up(ForwardCacheEntries) bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until ForwardCacheEntries) {
+      fwdCacheValid(i).allowUnsetRegToAvoidLatch()
+      fwdCacheObj(i).allowUnsetRegToAvoidLatch()
+      fwdCacheValue(i).allowUnsetRegToAvoidLatch()
+    }
+    fwdCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
 
   val incomingFwdValid = io.gcWriteSrcOopPtr.writeForward.valid
   val incomingFwdObj = io.gcWriteSrcOopPtr.writeForward.payload.srcOopPtr
   val incomingFwdValue = io.gcWriteSrcOopPtr.writeForward.payload.writeValue
 
-  val incomingFwdHitVec = Bits(ForwardCacheEntries bits)
+  if (cachesEnabled) {
+    val incomingFwdHitVec = Bits(ForwardCacheEntries bits)
 
-  for (i <- 0 until ForwardCacheEntries) {
-    incomingFwdHitVec(i) := fwdCacheValid(i) && fwdCacheObj(i) === incomingFwdObj
-  }
-
-  val incomingFwdHit = incomingFwdHitVec.orR
-  val incomingFwdHitIndex = OHToUInt(incomingFwdHitVec)
-
-  when(incomingFwdValid) {
-    when(incomingFwdHit) {
-      fwdCacheValue(incomingFwdHitIndex) := incomingFwdValue
-    } otherwise {
-      fwdCacheValid(fwdCacheReplacePtr) := True
-      fwdCacheObj(fwdCacheReplacePtr) := incomingFwdObj
-      fwdCacheValue(fwdCacheReplacePtr) := incomingFwdValue
-      fwdCacheReplacePtr := fwdCacheReplacePtr + U(1, fwdCacheReplacePtr.getWidth bits)
-    }
-  }.elsewhen(mainIsIdle && pushIsIdle && buf_count === U(0, buf_count.getWidth bits) && !waitForPrefetch) {
     for (i <- 0 until ForwardCacheEntries) {
-      fwdCacheValid(i) := False
+      incomingFwdHitVec(i) := fwdCacheValid(i) && fwdCacheObj(i) === incomingFwdObj
     }
-    fwdCacheReplacePtr := 0
+
+    val incomingFwdHit = incomingFwdHitVec.orR
+    val incomingFwdHitIndex = OHToUInt(incomingFwdHitVec)
+
+    when(incomingFwdValid) {
+      when(incomingFwdHit) {
+        fwdCacheValue(incomingFwdHitIndex) := incomingFwdValue
+      } otherwise {
+        fwdCacheValid(fwdCacheReplacePtr) := True
+        fwdCacheObj(fwdCacheReplacePtr) := incomingFwdObj
+        fwdCacheValue(fwdCacheReplacePtr) := incomingFwdValue
+        fwdCacheReplacePtr := fwdCacheReplacePtr + U(1, fwdCacheReplacePtr.getWidth bits)
+      }
+    }.elsewhen(
+      mainIsIdle &&
+        pushIsIdle &&
+        (if (prePopEnabled) {
+          buf_count === U(0, buf_count.getWidth bits) && !waitForPrefetch
+        } else {
+          True
+        })
+    ) {
+      for (i <- 0 until ForwardCacheEntries) {
+        fwdCacheValid(i) := False
+      }
+      fwdCacheReplacePtr := 0
+    }
   }
 
   def resolveForwardMark(obj: UInt, fallback: UInt): UInt = {
@@ -737,9 +793,11 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
 
     resolved := fallback
 
-    for (i <- 0 until ForwardCacheEntries) {
-      when(fwdCacheValid(i) && fwdCacheObj(i) === obj) {
-        resolved := fwdCacheValue(i)
+    if (cachesEnabled) {
+      for (i <- 0 until ForwardCacheEntries) {
+        when(fwdCacheValid(i) && fwdCacheObj(i) === obj) {
+          resolved := fwdCacheValue(i)
+        }
       }
     }
 
@@ -774,12 +832,16 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
     val WAIT_DONE     = new State
 
     IDLE.whenIsActive {
+      if (prePopEnabled) {
       val fetchPushFollowActive =
         pushFollowRem =/= U(0, 32 bits)
 
+      val trace2FetchInactive =
+        if (trace2FetchEnabled) !io.Trace2Fetch.valid else True
+
       io.toFetch.Pop.ready :=
         pushIsIdle &&
-          !io.Trace2Fetch.valid &&
+          trace2FetchInactive &&
           !waitForPrefetch &&
           !fetchPushFollowActive
 
@@ -864,6 +926,20 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
 
         goto(SEND)
       }
+      } else {
+        if (trace2FetchEnabled) {
+          io.toFetch.Pop.ready :=
+            pushIsIdle && !io.Trace2Fetch.valid
+        } else {
+          io.toFetch.Pop.ready := pushIsIdle
+        }
+
+        when(io.toFetch.Pop.fire) {
+          receiveTask(io.toFetch.Pop.payload, main_data)
+          main_data.fromObj := U(0, GCElementWidth bits)
+          goto(READ_OOP_REQ0)
+        }
+      }
     }
 
     // ------------------------------------------------------------------------
@@ -893,14 +969,18 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
           )
 
         val cacheEligible =
-          !main_data.oopCopyMeta.needQuery &&
-            !crossNow
+          if (cachesEnabled) {
+            !main_data.oopCopyMeta.needQuery && !crossNow
+          } else {
+            False
+          }
 
         val (cacheHit, cacheLine) =
-          lookupOopLineCache(line0Addr)
+          if (cachesEnabled) lookupOopLineCache(line0Addr)
+          else (False, U(0, MMUDataWidth bits))
 
         val pendingHit =
-          lookupOopPending(line0Addr)
+          if (cachesEnabled) lookupOopPending(line0Addr) else False
 
         val ownPendingFree =
           !oopPendingValid(0)
@@ -1428,6 +1508,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   // PushMreq 同样支持 cross-line 两个请求 back-to-back。
   // TracePush OOP 通常 needQuery=True，因此正常绕过 OOP Cache/MSHR。
   // ============================================================================
+  if (trace2FetchEnabled) {
   val pushFsm = new StateMachine {
     val IDLE          = new State with EntryPoint
     val READ_OOP_REQ0 = new State
@@ -1496,14 +1577,18 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
           )
 
         val cacheEligible =
-          !push_data.oopCopyMeta.needQuery &&
-            !crossNow
+          if (cachesEnabled) {
+            !push_data.oopCopyMeta.needQuery && !crossNow
+          } else {
+            False
+          }
 
         val (cacheHit, cacheLine) =
-          lookupOopLineCache(line0Addr)
+          if (cachesEnabled) lookupOopLineCache(line0Addr)
+          else (False, U(0, MMUDataWidth bits))
 
         val pendingHit =
-          lookupOopPending(line0Addr)
+          if (cachesEnabled) lookupOopPending(line0Addr) else False
 
         val ownPendingFree =
           !oopPendingValid(1)
@@ -1955,6 +2040,10 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
       }
     }
   }
+  pushIsIdle := pushFsm.isActive(pushFsm.IDLE)
+  } else {
+    pushIsIdle := True
+  }
 
   // ============================================================================
   // 4-way PreFetch workers
@@ -1968,6 +2057,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   //   miss 且其它 source 已有 pending 同 Line -> 原地等；
   //   miss 且无 pending -> 自己发 request，并占用 pending[2+i]。
   // ============================================================================
+  if (prePopEnabled) {
   val PreFetchWorkerNum      = 4
   val PreFetchWorkerIdxWidth = log2Up(PreFetchWorkerNum)
 
@@ -2438,16 +2528,20 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
         !preBuf(slotIdx).oopCopyMeta.needQuery
       ) {
         val (cacheHit, cacheLine) =
-          lookupOopLineCache(oopLine0Addr)
+          if (cachesEnabled) lookupOopLineCache(oopLine0Addr)
+          else (False, U(0, MMUDataWidth bits))
 
         val pendingHit =
-          lookupOopPending(oopLine0Addr)
+          if (cachesEnabled) lookupOopPending(oopLine0Addr) else False
+
+        val cacheEligible =
+          if (cachesEnabled) !oopCrossNow else False
 
         val ownPendingFree =
           !oopPendingValid(pendingIdx)
 
         val newCacheMiss =
-          !oopCrossNow &&
+          cacheEligible &&
             !cacheHit &&
             !pendingHit &&
             ownPendingFree
@@ -2457,7 +2551,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
             True
         }
 
-        when(!oopCrossNow && cacheHit) {
+        when(cacheEligible && cacheHit) {
           val logicalData =
             shiftLineToLogical(
               cacheLine,
@@ -2470,10 +2564,11 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
           preWorkerStage(i) :=
             PRE_STAGE_MW_REQ0
 
-        }.elsewhen(!oopCrossNow && pendingHit) {
+        }.elsewhen(cacheEligible && pendingHit) {
           // 等 owner fill Cache。
         }.elsewhen(
-          oopCrossNow ||
+          !cacheEligible ||
+            oopCrossNow ||
             (newCacheMiss && oopMissGrant(pendingIdx))
         ) {
           driveAlignedLineReadReq(
@@ -2506,7 +2601,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
             preWorkerLineResp1Valid(i) :=
               False
 
-            when(!oopCrossNow) {
+            when(cacheEligible) {
               oopPendingValid(pendingIdx) :=
                 True
 
@@ -2938,6 +3033,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
       }
     }
   }
+  }
 
   // ============================================================================
   // OOP Line Cache fill/update
@@ -2949,6 +3045,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
   // 不再根据 main/push/pre 短暂 idle 自动 flush。
   // Cache 仅在 reset 显式失效。
   // ============================================================================
+  if (cachesEnabled) {
   val oopPendingReadyVec =
     Bits(OopPendingNum bits)
 
@@ -3021,6 +3118,7 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
     oopPendingReady(oopPendingFillIdx) :=
       False
   }
+  }
 
   // 转发通知修补已固化的 MarkWord
   // 此代码块放在所有 FSM 之后，以确保同周期的陈旧 MMU 响应不会覆盖Copy2Survivor 的转发通知。resolveForwardMark() 也在 SEND 中调用，
@@ -3030,20 +3128,23 @@ class GCFetch extends Module with HWParameters with GCTopParameters with GCParam
       main_data.markWord := incomingFwdValue
     }
 
-    when(push_data.fromObj === incomingFwdObj) {
-      push_data.markWord := incomingFwdValue
+    if (trace2FetchEnabled) {
+      when(push_data.fromObj === incomingFwdObj) {
+        push_data.markWord := incomingFwdValue
+      }
     }
 
-    for (i <- 0 until PreFetchBufferNum) {
-      when(preBufValid(i) && preBufDone(i) && preBuf(i).fromObj === incomingFwdObj) {
-        preBuf(i).markWord := incomingFwdValue
+    if (prePopEnabled) {
+      for (i <- 0 until PreFetchBufferNum) {
+        when(preBufValid(i) && preBufDone(i) && preBuf(i).fromObj === incomingFwdObj) {
+          preBuf(i).markWord := incomingFwdValue
+        }
       }
     }
   }
 
   mainIsIdle := mainFsm.isActive(mainFsm.IDLE)
   mainIsWaitDone := mainFsm.isActive(mainFsm.WAIT_DONE)
-  pushIsIdle := pushFsm.isActive(pushFsm.IDLE)
 }
 
 object GCFetchVerilog extends App {

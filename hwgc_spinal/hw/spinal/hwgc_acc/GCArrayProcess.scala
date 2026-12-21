@@ -7,7 +7,7 @@ import spinal.lib.fsm._
 
 import scala.language.postfixOps
 
-class GCArrayProcess extends Module with HWParameters with GCTopParameters with GCParameters {
+class GCArrayProcess(cachesEnabled: Boolean = true) extends Module with HWParameters with GCTopParameters with GCParameters {
   val io = new Bundle {
     val Mreq              = master(new LocalMMUIO)
     val Fetch2Process     = slave(new GCToProcessUnit)
@@ -48,6 +48,7 @@ class GCArrayProcess extends Module with HWParameters with GCTopParameters with 
   val dest_length = RegInit(U(0, 32 bits))
   val step_ncreate = RegInit(U(0, 32 bits))
   val heap_region = RegInit(U(0, GCElementWidth bits))
+  val heapRegionHumongous = RegInit(False)
 
   val task_limit  = io.ConfigIO.StepperOffset(31 downto 0)
   val task_fanout = io.ConfigIO.StepperOffset(63 downto 32)
@@ -58,14 +59,28 @@ class GCArrayProcess extends Module with HWParameters with GCTopParameters with 
   val heapRegionCacheTag = Vec.fill(heapRegionCacheEntries)(RegInit(U(0, MMUAddrWidth bits)))
   val heapRegionCacheValid = Vec.fill(heapRegionCacheEntries)(RegInit(False))
   val heapRegionCacheReplacePtr = RegInit(U(0, log2Up(heapRegionCacheEntries) bits))
+  if (!cachesEnabled) {
+    for (i <- 0 until heapRegionCacheEntries) {
+      heapRegionCache(i).allowUnsetRegToAvoidLatch()
+      heapRegionCacheTag(i).allowUnsetRegToAvoidLatch()
+      heapRegionCacheValid(i).allowUnsetRegToAvoidLatch()
+    }
+    heapRegionCacheReplacePtr.allowUnsetRegToAvoidLatch()
+  }
 
   val heapRegionAddrLookup = (io.ConfigIO.HeapRegionBiasedBase + ((destOopPtr >> io.ConfigIO.HeapRegionShiftBy) << U(3))).resize(MMUAddrWidth)
   val heapRegionHitVec = Vec.fill(heapRegionCacheEntries)(Bool())
-  for (i <- 0 until heapRegionCacheEntries) {
-    heapRegionHitVec(i) := heapRegionCacheValid(i) && heapRegionCacheTag(i) === heapRegionAddrLookup
+  if (cachesEnabled) {
+    for (i <- 0 until heapRegionCacheEntries) {
+      heapRegionHitVec(i) := heapRegionCacheValid(i) && heapRegionCacheTag(i) === heapRegionAddrLookup
+    }
+  } else {
+    for (i <- 0 until heapRegionCacheEntries) {
+      heapRegionHitVec(i) := False
+    }
   }
 
-  val heapRegionHit = heapRegionHitVec.orR
+  val heapRegionHit = if (cachesEnabled) heapRegionHitVec.orR else False
   val heapRegionHitIndex = OHToUInt(heapRegionHitVec.asBits)
 
   // Main StateMachine
@@ -172,10 +187,15 @@ class GCArrayProcess extends Module with HWParameters with GCTopParameters with 
 
       issueDirectRead(io.Mreq, alignedAddr, U(4), SEND_TRACE) { rd =>
         val shifted = rd |>> (offset << 3)
-        heapRegionCacheValid(heapRegionCacheReplacePtr) := True
-        heapRegionCacheTag(heapRegionCacheReplacePtr)   := heapRegionAddrLookup
-        heapRegionCache(heapRegionCacheReplacePtr)      := (shifted(31 downto 0) & U(2, 32 bits)) =/= U(0)
-        heapRegionCacheReplacePtr := heapRegionCacheReplacePtr + 1
+        val isHumongous = (shifted(31 downto 0) & U(2, 32 bits)) =/= U(0)
+        heapRegionHumongous := isHumongous
+
+        if (cachesEnabled) {
+          heapRegionCacheValid(heapRegionCacheReplacePtr) := True
+          heapRegionCacheTag(heapRegionCacheReplacePtr)   := heapRegionAddrLookup
+          heapRegionCache(heapRegionCacheReplacePtr)      := isHumongous
+          heapRegionCacheReplacePtr := heapRegionCacheReplacePtr + 1
+        }
       }
     }
 
@@ -185,7 +205,9 @@ class GCArrayProcess extends Module with HWParameters with GCTopParameters with 
       io.Process2Trace.cmd.payload.OopType := oopType
       io.Process2Trace.cmd.payload.SrcOopPtr := srcOopPtr
       io.Process2Trace.cmd.payload.DestOopPtr := destOopPtr
-      io.Process2Trace.cmd.payload.ScanningInYoung := heapRegionCache(heapRegionHitIndex)
+      io.Process2Trace.cmd.payload.ScanningInYoung := (
+        if (cachesEnabled) heapRegionCache(heapRegionHitIndex) else heapRegionHumongous
+      )
       io.Process2Trace.cmd.payload.StepIndex := step_index
       io.Process2Trace.cmd.payload.StepNCreate := step_ncreate
       io.Process2Trace.cmd.payload.ArrayLength := dest_length + io.ConfigIO.ChunkSize
