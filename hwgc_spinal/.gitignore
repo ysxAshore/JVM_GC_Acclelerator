@@ -46,3 +46,7 @@ build/
 
 ### Scala ###
 .bsp/
+.metals/
+.idea/
+__pycache__/
+*.py[cod]

@@ -9,4 +9,9 @@
 .tmp_versions/
 Module.symvers
 modules.order
+/jdk/build_multi/
+/qemu_dev/**/a.out
+/test/benchmark/dacapo/
+/test/benchmark/renaissance-*.jar
+/test/benchmark/run_results/
 log
